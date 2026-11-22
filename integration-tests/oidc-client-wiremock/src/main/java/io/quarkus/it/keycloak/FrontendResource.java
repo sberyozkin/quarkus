@@ -79,6 +79,10 @@ public class FrontendResource {
     OidcClient jwtBearerGrantFileClientAuthClient;
 
     @Inject
+    @NamedOidcClient("exchange-grant-file")
+    OidcClient exchangeGrantFileClient;
+
+    @Inject
     @RestClient
     ProtectedResourceServiceRefreshIntervalTestClient tokenRefreshIntervalTestClient;
 
@@ -132,6 +136,12 @@ public class FrontendResource {
     @Path("echoTokenJwtBearerGrantFromFileClientAuth")
     public String echoTokenJwtBearerGrantFromFileClientAuth() {
         return jwtBearerGrantFileClientAuthClient.getTokens().await().indefinitely().getAccessToken();
+    }
+
+    @GET
+    @Path("echoTokenExchangeGrantFromFile")
+    public String echoTokenExchangeGrantFromFile() {
+        return exchangeGrantFileClient.getTokens().await().indefinitely().getAccessToken();
     }
 
     @GET

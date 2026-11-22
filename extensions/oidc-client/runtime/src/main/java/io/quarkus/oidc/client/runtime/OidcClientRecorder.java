@@ -1,10 +1,12 @@
 package io.quarkus.oidc.client.runtime;
 
 import java.io.IOException;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 
@@ -23,6 +25,7 @@ import io.quarkus.oidc.common.OidcEndpoint;
 import io.quarkus.oidc.common.OidcRequestContextProperties;
 import io.quarkus.oidc.common.OidcRequestFilter;
 import io.quarkus.oidc.common.OidcResponseFilter;
+import io.quarkus.oidc.common.runtime.ClientAssertionProvider;
 import io.quarkus.oidc.common.runtime.OidcCommonUtils;
 import io.quarkus.oidc.common.runtime.OidcConstants;
 import io.quarkus.oidc.common.runtime.OidcTlsSupport;
@@ -38,6 +41,11 @@ import io.vertx.core.http.HttpHeaders;
 public class OidcClientRecorder {
 
     private static final Logger LOG = Logger.getLogger(OidcClientRecorder.class);
+    // Reserved `grant-options.exchange` keys which configure how the token exchange grant subject token is loaded
+    private static final String EXCHANGE_GRANT_SUBJECT_TOKEN_PATH = "subject-token-path";
+    private static final String EXCHANGE_GRANT_SUBJECT_TOKEN_SOURCE = "subject-token-source";
+    private static final String EXCHANGE_GRANT_SUBJECT_TOKEN_SOURCE_BEARER = "bearer";
+    private static final String EXCHANGE_GRANT_SUBJECT_TOKEN_SOURCE_SPIFFE_JWT = "spiffe-jwt";
     private static final String CLIENT_ID_ATTRIBUTE = "client-id";
     static final String DEFAULT_OIDC_CLIENT_ID = "Default";
 
@@ -153,6 +161,7 @@ public class OidcClientRecorder {
         String grantType = oidcConfig.grant().type().getGrantType();
 
         MultiMap tokenGrantParams = null;
+        ClientAssertionProvider subjectTokenProvider = null;
 
         if (oidcConfig.grant().type() != Grant.Type.REFRESH) {
             tokenGrantParams = MultiMap.caseInsensitiveMultiMap();
@@ -183,14 +192,26 @@ public class OidcClientRecorder {
                                 tokenGrantParams.add(entry.getKey(), entry.getValue());
                             }
                         }
+                    } else if (oidcConfig.grant().type() == Grant.Type.EXCHANGE) {
+                        // The subject token source options configure how the subject token is loaded,
+                        // they are not grant parameters
+                        for (Map.Entry<String, String> entry : grantOptions.entrySet()) {
+                            if (!EXCHANGE_GRANT_SUBJECT_TOKEN_SOURCE.equals(entry.getKey())
+                                    && !EXCHANGE_GRANT_SUBJECT_TOKEN_PATH.equals(entry.getKey())) {
+                                tokenGrantParams.add(entry.getKey(), entry.getValue());
+                            }
+                        }
+                        subjectTokenProvider = getSubjectTokenProvider(oidcConfig, grantOptions, client, vertx);
                     } else {
                         tokenGrantParams.addAll(grantOptions);
                     }
                 }
                 if (oidcConfig.grant().type() == Grant.Type.EXCHANGE
                         && !tokenGrantParams.contains(OidcConstants.EXCHANGE_GRANT_SUBJECT_TOKEN_TYPE)) {
+                    // The loaded JWT bearer or SPIFFE JWT-SVID subject token is a JWT
                     tokenGrantParams.add(OidcConstants.EXCHANGE_GRANT_SUBJECT_TOKEN_TYPE,
-                            OidcConstants.EXCHANGE_GRANT_SUBJECT_ACCESS_TOKEN_TYPE);
+                            subjectTokenProvider != null ? OidcConstants.EXCHANGE_GRANT_SUBJECT_JWT_TOKEN_TYPE
+                                    : OidcConstants.EXCHANGE_GRANT_SUBJECT_ACCESS_TOKEN_TYPE);
                 }
             }
         }
@@ -200,7 +221,43 @@ public class OidcClientRecorder {
 
         return OidcClientImpl.of(client, metadataResolver, grantType,
                 tokenGrantParams, commonRefreshGrantParams, oidcConfig, oidcRequestFilters,
-                oidcResponseFilters, vertx);
+                oidcResponseFilters, vertx, subjectTokenProvider);
+    }
+
+    private static ClientAssertionProvider getSubjectTokenProvider(OidcClientConfig oidcConfig,
+            Map<String, String> grantOptions, OidcWebClient client, Vertx vertx) {
+        String sourceValue = grantOptions.get(EXCHANGE_GRANT_SUBJECT_TOKEN_SOURCE);
+        Optional<Path> tokenPath = Optional.ofNullable(grantOptions.get(EXCHANGE_GRANT_SUBJECT_TOKEN_PATH)).map(Path::of);
+        if (sourceValue == null && tokenPath.isEmpty()) {
+            return null;
+        }
+        final Credentials.Jwt.Source source;
+        if (sourceValue == null || EXCHANGE_GRANT_SUBJECT_TOKEN_SOURCE_BEARER.equals(sourceValue)) {
+            source = Credentials.Jwt.Source.BEARER;
+            if (tokenPath.isEmpty()) {
+                client.close();
+                throw new ConfigurationException(
+                        "'grant-options.exchange.subject-token-path' must be set when the token exchange grant"
+                                + " subject token is a JWT bearer token",
+                        Set.of("quarkus.oidc-client.grant-options"));
+            }
+        } else if (EXCHANGE_GRANT_SUBJECT_TOKEN_SOURCE_SPIFFE_JWT.equals(sourceValue)) {
+            source = Credentials.Jwt.Source.SPIFFE_JWT;
+        } else {
+            client.close();
+            throw new ConfigurationException(
+                    "Unsupported 'grant-options.exchange.subject-token-source' value '" + sourceValue
+                            + "', only 'bearer' and 'spiffe-jwt' are supported",
+                    Set.of("quarkus.oidc-client.grant-options"));
+        }
+        try {
+            // The subject token is a grant parameter, prefer the default audiences configured for the SPIFFE client
+            return OidcCommonUtils.getClientAssertionProvider(vertx, source, tokenPath, Optional.empty(),
+                    oidcConfig.authServerUrl(), true, "grant-options.exchange.subject-token-");
+        } catch (ConfigurationException ex) {
+            client.close();
+            throw ex;
+        }
     }
 
     private static String getEndpointUrl(OidcClientConfig oidcConfig) {
